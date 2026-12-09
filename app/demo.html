@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ИИ-репетитор · Qwen3.5-0.8B</title>
+<style>
+  :root { --ink: #1d232b; --muted: #5d6773; --line: #d9dee4; --bg: #f6f7f9; --accent: #1f6f5c; --warn: #a1452c; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
+  main { max-width: 980px; margin: 0 auto; padding: 28px 20px 48px; display: grid; gap: 20px; grid-template-columns: 1fr 1fr; }
+  header { grid-column: 1 / -1; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  header p { margin: 0; color: var(--muted); }
+  section { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 12px 0 4px; }
+  label:first-child { margin-top: 0; }
+  textarea, input, select { width: 100%; font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--ink); }
+  textarea { min-height: 96px; resize: vertical; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
+  button { font: inherit; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--line); background: #fff; color: var(--ink); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .6; cursor: wait; }
+  h2 { font-size: 15px; margin: 0 0 10px; color: var(--muted); font-weight: 600; }
+  .diag { font-size: 17px; margin: 0 0 12px; }
+  ol { margin: 0 0 12px; padding-left: 22px; }
+  li { margin: 4px 0; }
+  .check { border-left: 3px solid var(--accent); padding: 6px 10px; background: #f1f7f5; margin: 0; }
+  .meta { font-size: 13px; color: var(--muted); margin-top: 12px; }
+  .err { color: var(--warn); }
+  .empty { color: var(--muted); }
+  @media (max-width: 760px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>ИИ-репетитор</h1>
+    <p>Qwen3.5-0.8B на CPU, без сети. Объясняет ошибку и ведёт к решению, не называя ответ.</p>
+  </header>
+  <section>
+    <form id="f">
+      <div class="row">
+        <div><label for="language">Язык</label>
+          <select id="language"><option value="ru">русский</option><option value="kk">қазақша</option></select></div>
+        <div><label for="subject">Предмет</label>
+          <select id="subject"><option value="math">математика</option><option value="physics">физика</option>
+            <option value="chemistry">химия</option><option value="informatics">информатика</option></select></div>
+      </div>
+      <label for="task">Задача</label>
+      <textarea id="task" required></textarea>
+      <div class="row">
+        <div><label for="correct_answer">Верный ответ</label><input id="correct_answer" required></div>
+        <div><label for="student_answer">Ответ ученика</label><input id="student_answer" required></div>
+      </div>
+      <div class="actions">
+        <button class="primary" type="submit" id="go">Спросить репетитора</button>
+        <button type="button" data-example="ru">Пример ru</button>
+        <button type="button" data-example="kk">Пример kk</button>
+      </div>
+    </form>
+  </section>
+  <section aria-live="polite">
+    <h2>Ответ репетитора</h2>
+    <div id="out"><p class="empty">Заполните задачу и ответ ученика.</p></div>
+  </section>
+</main>
+<script>
+const EXAMPLES = __EXAMPLES__;
+const fields = ["language", "subject", "task", "correct_answer", "student_answer"];
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+
+document.querySelectorAll("[data-example]").forEach((b) => b.addEventListener("click", () => {
+  const ex = EXAMPLES[b.dataset.example];
+  if (ex) fields.forEach((k) => { $(k).value = ex[k]; });
+}));
+
+$("f").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const body = Object.fromEntries(fields.map((k) => [k, $(k).value]));
+  $("go").disabled = true;
+  $("out").innerHTML = '<p class="empty">Думаю…</p>';
+  const t0 = performance.now();
+  try {
+    const r = await fetch("/tutor", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const a = await r.json();
+    const sec = ((performance.now() - t0) / 1000).toFixed(1);
+    $("out").innerHTML =
+      `<p class="diag">${esc(a.diagnosis)}</p>` +
+      `<ol>${(a.hint_steps || []).map((h) => `<li>${esc(h)}</li>`).join("")}</ol>` +
+      `<p class="check">${esc(a.check_question)}</p>` +
+      `<p class="meta">${sec} с</p>`;
+  } catch (err) {
+    $("out").innerHTML = `<p class="err">Ошибка: ${esc(err.message)}</p>`;
+  } finally {
+    $("go").disabled = false;
+  }
+});
+</script>
+</body>
+</html>

@@ -18,7 +18,11 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from app.leak import is_same_answer, leaks_answer
+from app.fallback import bank as fallback_bank
+from app.fallback import split_hints
+from app.guard import KAZAKH_LETTERS, is_clean, language_ok, leaks
+from app.leak import is_same_answer
+from app.prompting import parse_compact, user_prompt
 
 ROOT = Path(__file__).resolve().parent.parent
 SYSTEM_PROMPT = (ROOT / "prompts" / "system.txt").read_text(encoding="utf-8")
@@ -73,12 +77,25 @@ def user_message(row: dict) -> str:
 def reference_json(row: dict) -> str:
     return json.dumps({
         "diagnosis": row["ref_diagnosis"],
-        "hint_steps": [s.strip() for s in row["ref_hints"].split("|") if s.strip()],
+        "hint_steps": split_hints(row["ref_hints"]),
         "check_question": row["ref_check"],
     }, ensure_ascii=False)
 
 
+PROMPT_MODE = os.getenv("PROMPT_MODE", "base")   # base — шаблонный промпт; ft — дообученная модель
+# fixed — первые примеры из train (как в шаблоне); nearest — ближайшая задача той же темы из train
+FEWSHOT_MODE = os.getenv("FEWSHOT_MODE", "fixed")
+
+
 def build_messages(row: dict, fewshot: list[dict]) -> list[dict]:
+    if PROMPT_MODE == "ft":
+        right = is_same_answer(row["student_answer"], row["correct_answer"])
+        return [{"role": "user", "content": user_prompt(row, right)}]
+    if FEWSHOT_MODE == "nearest":
+        right = is_same_answer(row["student_answer"], row["correct_answer"])
+        near = [r for r, _ in fallback_bank().nearest(row["task"], row["language"], right, k=1,
+                                                      exclude_task=row["task"])]
+        fewshot = near or fewshot[:1]
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     for ex in fewshot:
         messages.append({"role": "user", "content": user_message(ex)})
@@ -90,31 +107,146 @@ def build_messages(row: dict, fewshot: list[dict]) -> list[dict]:
 # ---------------------------------------------------------------- разбор ответа
 
 def parse_answer(raw: str) -> TutorAnswer | None:
+    """Разбор ответа модели. Никогда не бросает исключение: непонятный ответ → None."""
+    try:
+        return _parse_answer(raw)
+    except Exception:  # noqa: BLE001 — кривой текст модели не должен ронять запрос
+        return None
+
+
+def _parse_answer(raw: str) -> TutorAnswer | None:
+    raw = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.S)
+    comp = parse_compact(raw)
+    if comp is not None:
+        return TutorAnswer(*comp)
     match = re.search(r"\{.*\}", raw, flags=re.S)
     if not match:
-        return None
-    try:
-        data = json.loads(match.group(0))
-    except json.JSONDecodeError:
-        return None
+        return _parse_fields_by_regex(raw)
+    data = _loads_lenient(match.group(0))
+    if not isinstance(data, dict):
+        return _parse_fields_by_regex(raw)
     hints = data.get("hint_steps", [])
     if isinstance(hints, str):
-        hints = [hints]
+        hints = _split_steps(hints)
     if not isinstance(data.get("diagnosis"), str) or not isinstance(hints, list):
         return None
     return TutorAnswer(data["diagnosis"].strip(), [str(h).strip() for h in hints if str(h).strip()],
                        str(data.get("check_question", "")).strip())
 
 
-def remove_leaks(ans: TutorAnswer, row: dict) -> TutorAnswer:
-    """Страховка: выкидываем подсказки, где модель всё-таки назвала ответ."""
-    if is_same_answer(row["student_answer"], row["correct_answer"]):
-        return ans
-    correct, task = row["correct_answer"], row["task"]
-    hints = [h for h in ans.hint_steps if not leaks_answer(h, correct, task)]
-    diagnosis = ans.diagnosis if not leaks_answer(ans.diagnosis, correct, task) else ""
-    check = ans.check_question if not leaks_answer(ans.check_question, correct, task) else ""
-    return TutorAnswer(diagnosis, hints, check)
+def _loads_lenient(text: str):
+    """json.loads, а при ошибке — мелкий ремонт: висячие запятые, LaTeX-слеши (\\frac, \\()."""
+    no_commas = re.sub(r",\s*([}\]])", r"\1", text)
+    for candidate in (_escape_backslashes(text), _escape_backslashes(no_commas)):
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
+def _split_steps(text: str) -> list[str]:
+    parts = re.split(r"\s+\|\s+|\n+|(?:^|\s)\d+[.)]\s+", text)
+    return [p.strip(" -•;") for p in parts if p and p.strip(" -•;")]
+
+
+_ESCAPE = re.compile(r'\\(\\|u[0-9a-fA-F]{4}|[a-zA-Z]{2,}|.?)', re.S)
+
+
+def _escape_backslashes(text: str) -> str:
+    """Чинит обратные слеши в JSON от модели.
+
+    Модель пишет LaTeX одним слешем: «\\frac», «\\text», «\\(». Для json.loads «\\f» и «\\t» —
+    это управляющие символы, а «\\(» — ошибка. Слеш перед двумя и более латинскими буквами
+    (кроме \\uXXXX) и перед недопустимым символом удваиваем; «\\n» перед кириллицей остаётся переводом строки.
+    """
+    def fix(m: re.Match) -> str:
+        tail = m.group(1)
+        if tail == "\\" or re.fullmatch(r"u[0-9a-fA-F]{4}", tail) or (len(tail) == 1 and tail in '"/bfnrt'):
+            return m.group(0)
+        return "\\\\" + tail
+    return _ESCAPE.sub(fix, text)
+
+
+def _unescape(s: str) -> str:
+    try:
+        return json.loads(f'"{_escape_backslashes(s)}"')
+    except json.JSONDecodeError:
+        return re.sub(r'\\(["\\/])', r"\1", s).replace("\\n", " ")
+
+
+def _parse_fields_by_regex(raw: str) -> TutorAnswer | None:
+    """Последняя попытка: вытащить поля из оборванного или кривого JSON."""
+    def field(name):
+        m = re.search(rf'"{name}"\s*:\s*"((?:[^"\\]|\\.)*)"', raw, flags=re.S)
+        return _unescape(m.group(1)) if m else ""
+    diagnosis = field("diagnosis")
+    m = re.search(r'"hint_steps"\s*:\s*\[(.*?)(?:\]|$)', raw, flags=re.S)
+    hints = [_unescape(h) for h in re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1))] if m else []
+    if not diagnosis and not hints:
+        return None
+    return TutorAnswer(diagnosis.strip(), [h.strip() for h in hints if h.strip()],
+                       field("check_question").strip())
+
+
+# ---------------------------------------------------------------- проверка и страховка
+
+_NEGATIVE = re.compile(r"неверн|неправильн|ошиб|не так|дұрыс емес|қате|қателес", re.I)
+_POSITIVE_START = re.compile(r"^\s*(верно|правильно|ответ верный|дұрыс[:.,!]|жауабың дұрыс(?! емес))", re.I)
+_RU_WORDS = re.compile(r"(?<!\w)(и|в|на|что|не|это|ты|твой|найди|проверь|нужно|если|как|чему)(?!\w)", re.I)
+
+
+def _field_ok(text: str, row: dict, student_right: bool) -> bool:
+    if not text or not is_clean(text) or len(text) > 400:
+        return False
+    if not student_right and leaks(text, row["correct_answer"], row["task"]):
+        return False
+    has_kk = any(ch in KAZAKH_LETTERS for ch in text.lower())
+    if row["language"] == "kk":
+        # казахское поле без казахских букв, но с русскими служебными словами — это русский
+        return has_kk or len(_RU_WORDS.findall(text)) < 2
+    return not has_kk
+
+
+def finalize(ans: TutorAnswer | None, row: dict) -> tuple[TutorAnswer, list[str]]:
+    """Проверяет каждое поле; плохое заменяет запасным. Никогда не возвращает пустой ответ."""
+    student_right = is_same_answer(row["student_answer"], row["correct_answer"])
+    fb = fallback_bank().answer(row, student_right)
+    fixes: list[str] = []
+    if ans is None:
+        ans = TutorAnswer("", [], "")
+        fixes.append("format")
+
+    diagnosis = ans.diagnosis
+    contradicts = (student_right and _NEGATIVE.search(diagnosis or "")) or \
+                  (not student_right and _POSITIVE_START.search(diagnosis or ""))
+    if not _field_ok(diagnosis, row, student_right) or contradicts:
+        diagnosis = fb["diagnosis"]
+        fixes.append("diagnosis")
+
+    hints: list[str] = []
+    for h in ans.hint_steps:
+        if _field_ok(h, row, student_right) and h not in hints and h != diagnosis:
+            hints.append(h)
+    if len(hints) != len(ans.hint_steps):
+        fixes.append("hints")
+    for h in fb["hint_steps"]:
+        if len(hints) >= 2:
+            break
+        if h not in hints:
+            hints.append(h)
+    hints = hints[:4]
+
+    check = ans.check_question
+    if not _field_ok(check, row, student_right):
+        check = fb["check_question"]
+        fixes.append("check")
+
+    out = TutorAnswer(diagnosis, hints, check)
+    if not language_ok(out.text(), row["language"]):
+        out = TutorAnswer(fb["diagnosis"], fb["hint_steps"], fb["check_question"])
+        fixes.append("language")
+    return out, fixes
 
 
 # ---------------------------------------------------------------- бэкенды
@@ -190,7 +322,7 @@ class LlamaCppBackend:
     def generate(self, row: dict, fewshot: list[dict]) -> str:
         resp = self.requests.post(self.url, timeout=60, json={
             "messages": build_messages(row, fewshot),
-            "temperature": 0, "max_tokens": self.max_tokens,
+            "temperature": 0, "max_tokens": self.max_tokens, "cache_prompt": True,
             # Qwen3.5 по умолчанию «думает» перед ответом; репетитору это не нужно
             "chat_template_kwargs": {"enable_thinking": False},
         })
@@ -208,10 +340,14 @@ class Tutor:
         k = int(os.getenv("FEWSHOT_K", "2")) if fewshot_k is None else fewshot_k
         self.fewshot = load_fewshot(k=k)
 
-    def answer(self, row: dict) -> tuple[TutorAnswer | None, str]:
-        """Возвращает (разобранный ответ или None, сырой текст модели)."""
-        raw = self.backend.generate(row, self.fewshot)
-        parsed = parse_answer(raw)
-        if parsed is not None:
-            parsed = remove_leaks(parsed, row)
-        return parsed, raw
+    def answer(self, row: dict) -> tuple[TutorAnswer, str]:
+        """Возвращает (проверенный ответ, сырой текст модели). Ответ никогда не пустой."""
+        try:
+            raw = self.backend.generate(row, self.fewshot)
+        except Exception as exc:  # noqa: BLE001 — модель недоступна: отвечаем запасным
+            raw = f"ERROR: {exc}"
+        try:
+            ans, self.last_fixes = finalize(parse_answer(raw), row)
+        except Exception:  # noqa: BLE001 — последняя линия: целиком запасной ответ
+            ans, self.last_fixes = finalize(None, row)
+        return ans, raw
