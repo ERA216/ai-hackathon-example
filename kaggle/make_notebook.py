@@ -12,7 +12,7 @@ CELLS = [
 Ноутбук воспроизводит модель из образа команды целиком:
 
 1. клонирует репозиторий команды;
-2. генерирует синтетические задачи (`train/synth`, детерминированно) и собирает диалоги для обучения (`train/prepare_data.py`);
+2. генерирует синтетические задачи (`train/synth`, детерминированно), добавляет задачи модели-учителя по новым темам (`data/teacher.csv`, файл в репозитории) и собирает диалоги для обучения (`train/prepare_data.py`);
 3. дообучает LoRA на двух T4 (`train/sft.py train`);
 4. сливает LoRA с базовыми весами и конвертирует в GGUF скриптом llama.cpp той же версии, что в базовом образе (b13075);
 5. квантует и кладёт `model.gguf` в Output, печатает SHA-256 — он должен совпасть с файлом в релизе.
@@ -22,7 +22,9 @@ CELLS = [
 REPO = "https://github.com/ERA216/ai-hackathon-example"   # репозиторий команды
 REF = "main"                 # ветка или коммит
 EPOCHS = 3
-QUANT = "Q8_0"               # тип квантования итогового model.gguf
+LR, RANK, ALPHA = 2e-4, 64, 128   # LoRA
+QUANT = "Q4_K_M"             # тип квантования итогового model.gguf
+EMB = "q4_k"                 # таблица эмбеддингов (она же выходной слой): q6_k → q4_k даёт +30% к генерации
 LLAMA_TAG = "b13075"         # как в базовом образе организатора"""),
     ("code", """import os, subprocess, sys, shutil, hashlib, glob
 import torch
@@ -40,14 +42,16 @@ run(f"git clone -q {REPO} /kaggle/working/repo && cd /kaggle/working/repo && git
 os.chdir("/kaggle/working/repo")
 print("GPU:", [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())])"""),
     ("code", """# Данные: 2000 записей data/train.csv + синтетика на 40 новых тем (верные ответы считает код)
+# + задачи модели-учителя по ~140 новым темам (data/teacher.csv, см. train/teacher.py; API здесь не нужен)
 run("python -m train.synth --per-topic 50 --seed 7 --out build/synth.csv")
-run("python -m train.prepare_data --train data/train.csv build/synth.csv --out build/data")
-run("sha256sum build/synth.csv build/data/train.jsonl")"""),
-    ("code", """# Дообучение: LoRA r=64 на всех линейных слоях, потери только по ответу.
+run("python -m train.prepare_data --train data/train.csv build/synth.csv data/teacher.csv --out build/data")
+run("sha256sum build/synth.csv data/teacher.csv build/data/train.jsonl")"""),
+    ("code", """# Дообучение: LoRA на всех линейных слоях, потери только по ответу.
 # T4 не умеет bf16 — смешанная точность fp16; батч 4 × 2 GPU × накопление 4 = 32.
 ngpu = torch.cuda.device_count()
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-args = f"--data build/data --out out --epochs {EPOCHS} --fp16 --grad-ckpt --batch 4 --global-batch 32"
+args = (f"--data build/data --out out --epochs {EPOCHS} --lr {LR} --rank {RANK} --alpha {ALPHA} "
+        "--fp16 --grad-ckpt --batch 4 --global-batch 32")
 launcher = f"torchrun --standalone --nproc_per_node {ngpu}" if ngpu > 1 else "python"
 run(f"{launcher} train/sft.py train {args}")"""),
     ("code", """# Слияние LoRA (в fp32) и конвертация в GGUF f16 скриптом llama.cpp той же версии
@@ -58,13 +62,14 @@ run(f"mkdir -p /tmp/llama-bin && curl -fsSL {url} | tar xz -C /tmp/llama-bin")
 quantize = glob.glob("/tmp/llama-bin/**/llama-quantize", recursive=True)[0]
 bindir = os.path.dirname(quantize)
 env = {**os.environ, "LD_LIBRARY_PATH": bindir}
-run(f"{quantize} out/model-f16.gguf /kaggle/working/model.gguf {QUANT}", env=env)
+run(f"{quantize} --token-embedding-type {EMB} --output-tensor-type {EMB} out/model-f16.gguf "
+    f"/kaggle/working/model.gguf {QUANT}", env=env)
 h = hashlib.sha256(open("/kaggle/working/model.gguf", "rb").read()).hexdigest()
 print("model.gguf", round(os.path.getsize("/kaggle/working/model.gguf") / 2**20), "МБ, SHA-256", h)"""),
     ("code", """# Проверка: модель отвечает в нужном формате на задачу из data/check.csv (CPU, как в образе)
 import csv, json, time, requests
 server = subprocess.Popen(f"{bindir}/llama-server -m /kaggle/working/model.gguf --port 8081 -t 4 -c 4096 "
-                          "--spec-type draft-mtp --spec-draft-n-max 1 --log-disable",
+                          "--log-disable",
                           shell=True, env=env)
 for _ in range(120):
     try:

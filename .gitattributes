@@ -1,0 +1,3 @@
+# Скрипты для Linux-контейнера и Kaggle — всегда с LF
+*.sh text eol=lf
+Dockerfile text eol=lf

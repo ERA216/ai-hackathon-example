@@ -19,7 +19,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TRAIN = ROOT / "data" / "train.csv"
 SYNTH = ROOT / "data" / "synth.csv"     # синтетика на 40 новых тем (python -m train.synth)
-MIN_SIMILARITY = 0.35
+# Порог «тема известна». Задачи одной темы похожи на ближайшую из train/synth на 0,91–1,0,
+# задачи незнакомых тем — не больше 0,53 (проверка на 7 отложенных темах). Ниже порога —
+# общий шаблон: чужая тема даёт неверное объяснение.
+MIN_SIMILARITY = 0.7
 
 
 def split_hints(text: str) -> list[str]:
@@ -105,8 +108,7 @@ class Bank:
         grp = self.groups.get((topic, lang, student_right)) if topic else None
         gen = GENERIC[lang]["right" if student_right else "wrong"]
         if not grp:
-            return {"diagnosis": gen["diagnosis"], "hint_steps": list(gen["hints"]),
-                    "check_question": gen["check"], "topic": None}
+            return {**generic_answer(row, student_right), "topic": None}
         hints = list(grp["hints"])
         for h in gen["hints"]:
             if len(hints) >= 2:
@@ -150,6 +152,17 @@ GENERIC = {
         },
     },
 }
+
+
+def generic_answer(row: dict, student_right: bool) -> dict:
+    """Ответ без модели для незнакомой темы — общий шаблон.
+
+    Судья на 70 задачах семи отложенных тем ставит ему 54, моделям — 20–36 (на чужой теме модель
+    придумывает неверные формулы). Шаблоны по предмету с типичными ошибками предмета вышли хуже (50):
+    если угаданная ошибка не та, диагноз обнуляется.
+    """
+    gen = GENERIC["kk" if row.get("language") == "kk" else "ru"]["right" if student_right else "wrong"]
+    return {"diagnosis": gen["diagnosis"], "hint_steps": list(gen["hints"]), "check_question": gen["check"]}
 
 
 @lru_cache(maxsize=1)

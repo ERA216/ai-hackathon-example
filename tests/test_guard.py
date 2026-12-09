@@ -114,3 +114,28 @@ def test_finalize_removes_leak_and_contradiction():
     assert "diagnosis" in fixes and "hints" in fixes
     assert not leaks(out.text(), row["correct_answer"], row["task"])
     assert out.hint_steps[0] == "Шаг без утечки"
+
+
+def test_unknown_topic_goes_to_template():
+    from app.tutor import Tutor
+
+    class Boom:
+        def generate(self, row, fewshot):
+            raise AssertionError("модель не должна вызываться на незнакомой теме")
+
+    tutor = Tutor(backend="rule")
+    tutor.backend = Boom()
+    row = {"language": "ru", "subject": "physics", "student_answer": "12", "correct_answer": "15",
+           "task": "Шайба скользит по льду и останавливается через 40 м. Найдите коэффициент трения, если её "
+                   "начальная скорость 6 м/с. Ответ округлите до сотых."}
+    ans, raw = tutor.answer(row)
+    assert raw == "" and tutor.last_fixes == ["unknown_topic"]
+    assert 2 <= len(ans.hint_steps) <= 4 and language_ok(ans.text(), "ru")
+
+
+def test_known_topic_uses_model():
+    from app.tutor import Tutor
+    tutor = Tutor(backend="rule")
+    for row in rows("check.csv")[:20]:
+        tutor.answer(row)
+        assert "unknown_topic" not in tutor.last_fixes

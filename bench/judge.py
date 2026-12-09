@@ -25,6 +25,7 @@ import os
 import random
 import statistics
 import sys
+import threading
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -126,37 +127,47 @@ class QuotaExhausted(RuntimeError):
 
 
 class Gemini:
-    def __init__(self, key: str, model: str, rpm: float):
+    def __init__(self, key: str, model: str, rpm: float, system: str = SYSTEM, schema: dict | None = SCHEMA,
+                 temperature: float = 0.0, config: dict | None = None):
         self.key, self.model = key, model
+        self.system, self.schema, self.temperature = system, schema, temperature
+        self.config = config or {}                   # доп. generationConfig, например thinkingConfig
         self.gap = 60.0 / rpm if rpm > 0 else 0.0
         self.last = 0.0
+        self.lock = threading.Lock()
         self.calls = self.tokens = 0
-        self.use_system = self.use_schema = True     # у Gemma бывает нельзя ни то, ни другое
+        self.use_system = True                       # у Gemma бывает нельзя ни system, ни схему
+        self.use_schema = schema is not None
+
+    def _pace(self) -> None:
+        with self.lock:                              # потоки делят один темп запросов
+            wait = self.last + self.gap - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            self.last = time.monotonic()
 
     def __call__(self, text: str) -> str:
         err = ""
         for attempt in range(9):
             body = {"contents": [{"role": "user", "parts": [
-                        {"text": text if self.use_system else SYSTEM + "\n\n" + text}]}],
-                    "generationConfig": {"temperature": 0}}
+                        {"text": text if self.use_system else self.system + "\n\n" + text}]}],
+                    "generationConfig": {"temperature": self.temperature, **self.config}}
             if self.use_system:
-                body["systemInstruction"] = {"parts": [{"text": SYSTEM}]}
+                body["systemInstruction"] = {"parts": [{"text": self.system}]}
             if self.use_schema:
-                body["generationConfig"].update(responseMimeType="application/json", responseSchema=SCHEMA)
-            wait = self.last + self.gap - time.monotonic()
-            if wait > 0:
-                time.sleep(wait)
-            self.last = time.monotonic()
+                body["generationConfig"].update(responseMimeType="application/json", responseSchema=self.schema)
+            self._pace()
             try:
                 r = requests.post(f"{API}/models/{self.model}:generateContent",
-                                  headers={"x-goog-api-key": self.key}, json=body, timeout=120)
+                                  headers={"x-goog-api-key": self.key}, json=body, timeout=300)
             except requests.RequestException as e:
                 err, delay = repr(e), 5 * 2 ** attempt
             else:
                 if r.status_code == 200:
                     j = r.json()
-                    self.calls += 1
-                    self.tokens += j.get("usageMetadata", {}).get("totalTokenCount", 0)
+                    with self.lock:
+                        self.calls += 1
+                        self.tokens += j.get("usageMetadata", {}).get("totalTokenCount", 0)
                     cands = j.get("candidates") or [{}]
                     parts = cands[0].get("content", {}).get("parts", [])
                     return "".join(p.get("text", "") for p in parts if not p.get("thought"))
@@ -172,7 +183,7 @@ class Gemini:
                     continue
                 if r.status_code not in (429, 500, 502, 503, 504):
                     raise RuntimeError(err)
-                delay = _retry_delay(r) or 10 * 2 ** attempt
+                delay = _retry_delay(r) or (5 * (attempt + 1) if r.status_code == 503 else 10 * 2 ** attempt)
                 if r.status_code == 429 and delay > 600:
                     raise QuotaExhausted(
                         f"дневной лимит {self.model} исчерпан (сброс через {delay / 3600:.1f} ч, в 13:00 по Астане). "

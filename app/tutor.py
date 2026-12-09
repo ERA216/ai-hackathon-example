@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.fallback import bank as fallback_bank
-from app.fallback import split_hints
+from app.fallback import generic_answer, split_hints
 from app.guard import KAZAKH_LETTERS, is_clean, language_ok, leaks
 from app.leak import is_same_answer
 from app.prompting import parse_compact, user_prompt
@@ -85,6 +85,9 @@ def reference_json(row: dict) -> str:
 PROMPT_MODE = os.getenv("PROMPT_MODE", "base")   # base — шаблонный промпт; ft — дообученная модель
 # fixed — первые примеры из train (как в шаблоне); nearest — ближайшая задача той же темы из train
 FEWSHOT_MODE = os.getenv("FEWSHOT_MODE", "fixed")
+# Задача незнакомой темы (не похожа ни на одну из train/synth, см. app.fallback.MIN_SIMILARITY):
+# template — ответ шаблоном предмета без модели; model — как обычно, через модель
+UNKNOWN_TOPIC = os.getenv("UNKNOWN_TOPIC", "template")
 
 
 def build_messages(row: dict, fewshot: list[dict]) -> list[dict]:
@@ -342,6 +345,12 @@ class Tutor:
 
     def answer(self, row: dict) -> tuple[TutorAnswer, str]:
         """Возвращает (проверенный ответ, сырой текст модели). Ответ никогда не пустой."""
+        if UNKNOWN_TOPIC == "template" and fallback_bank().topic(row["task"], row["language"])[0] is None:
+            # незнакомая тема: модель здесь путает формулы с похожих тем, шаблон предмета надёжнее
+            right = is_same_answer(row["student_answer"], row["correct_answer"])
+            fb = generic_answer(row, right)
+            self.last_fixes = ["unknown_topic"]
+            return TutorAnswer(fb["diagnosis"], fb["hint_steps"], fb["check_question"]), ""
         try:
             raw = self.backend.generate(row, self.fewshot)
         except Exception as exc:  # noqa: BLE001 — модель недоступна: отвечаем запасным
