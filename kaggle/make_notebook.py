@@ -71,12 +71,15 @@ import csv, json, time, requests
 server = subprocess.Popen(f"{bindir}/llama-server -m /kaggle/working/model.gguf --port 8081 -t 4 -c 4096 "
                           "--log-disable",
                           shell=True, env=env)
-for _ in range(120):
+for _ in range(120):                 # пока модель грузится, /health отвечает 503
     try:
         if requests.get("http://127.0.0.1:8081/health", timeout=1).ok:
             break
     except requests.RequestException:
-        time.sleep(1)
+        pass
+    time.sleep(1)
+else:
+    raise RuntimeError("llama-server не поднялся за 120 с")
 os.environ.update(TUTOR_BACKEND="llamacpp", PROMPT_MODE="ft", LLAMA_URL="http://127.0.0.1:8081")
 sys.path.insert(0, os.getcwd())
 from app.tutor import Tutor
@@ -85,7 +88,9 @@ rows = list(csv.DictReader(open("data/check.csv", encoding="utf-8")))
 for row in (rows[0], next(r for r in rows if r["language"] == "kk")):
     t = time.time()
     ans, raw = tutor.answer(row)
+    assert raw and not raw.startswith("ERROR"), f"модель не ответила: {raw[:200]}"
     print(f"{row['language']} | {row['task'][:80]}\\nученик: {row['student_answer']}  ({time.time() - t:.1f} с)")
+    print("модель:", raw.strip().replace("\\n", " / ")[:300])
     print(json.dumps(ans.to_dict(), ensure_ascii=False, indent=1), "\\n")
 server.terminate()"""),
     ("code", """# В Output остаются model.gguf и журнал обучения; промежуточные файлы удаляем
