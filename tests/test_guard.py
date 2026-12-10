@@ -106,14 +106,50 @@ def test_finalize_never_empty(lang, right):
             assert not leaks(out.text(), row["correct_answer"], row["task"])
 
 
+UNKNOWN_TASK = ("Шайба скользит по льду и останавливается через 40 м. Найдите коэффициент трения, если её "
+                "начальная скорость 6 м/с. Ответ округлите до сотых.")
+
+
 def test_finalize_removes_leak_and_contradiction():
-    row = _row("ru", False)
+    # тема незнакомая: проверка сбоев по эталонам темы (Bank.repair) не вмешивается
+    row = {**_row("ru", False), "task": UNKNOWN_TASK}
     leaky = TutorAnswer(f"Верно! Ответ {row['correct_answer']}",
                         ["Шаг без утечки", f"Получится {row['correct_answer']}", "Ещё шаг"], "Понял?")
     out, fixes = finalize(leaky, row)
     assert "diagnosis" in fixes and "hints" in fixes
     assert not leaks(out.text(), row["correct_answer"], row["task"])
     assert out.hint_steps[0] == "Шаг без утечки"
+
+
+def test_repair_keeps_reference_phrases_of_unseen_tasks():
+    """Эталоны check.csv банк не видел: ни одна их фраза не должна считаться сбоем."""
+    for row in rows("check.csv"):
+        topic, _ = bank().topic(row["task"], row["language"], row["subject"])
+        for p in [row["ref_diagnosis"], row["ref_check"], *split_hints(row["ref_hints"])]:
+            assert bank().repair(p, topic, row["language"], row["task"]) == p
+
+
+def test_repair_fixes_model_glitches():
+    """Настоящие сбои модели на check.csv: английское слово, опечатка, смешение языков."""
+    check = {r["id"]: r for r in rows("check.csv")}
+
+    def fix(rid, text):
+        row = check[rid]
+        topic, _ = bank().topic(row["task"], row["language"], row["subject"])
+        return bank().repair(text, topic, row["language"], row["task"])
+
+    assert fix("46", "Выполни программу вручную для n = 4: сколько раз сработает loop?") == \
+        "Выполни программу вручную для n = 4: сколько раз сработает count += 1?"
+    assert fix("93", "Жүкті ауырдатса, период қалай өзгеруі керек? Ал сенің формулаңда ше?") == \
+        "Жүкті ауырлатса, период қалай өзгеруі керек? Ал сенің формулаңда ше?"
+    assert fix("36", "Кейбір жолды путевым (описание) түрінде жазып, оның ұзындығын тексеріп көршіясың ба?") is None
+    row = check["36"]
+    bad = TutorAnswer(row["ref_diagnosis"], ["Ең жақын көршіні «қарапайым» жолға кепілдік берейді",
+                                             *split_hints(row["ref_hints"])[1:]],
+                      "Кейбір жолды путевым (описание) түрінде жазып, оның ұзындығын тексеріп көршіясың ба?")
+    out, fixes = finalize(bad, row)
+    assert "glitch" in fixes and "путевым" not in out.text() and "берейді" not in out.text()
+    assert 2 <= len(out.hint_steps) <= 4 and language_ok(out.text(), "kk")
 
 
 def test_unknown_topic_goes_to_template():

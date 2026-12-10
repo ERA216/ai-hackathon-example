@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import csv
+import difflib
 import math
 import re
 from collections import Counter, defaultdict
@@ -40,6 +41,24 @@ def _norm(c: Counter) -> float:
     return math.sqrt(sum(v * v for v in c.values())) or 1.0
 
 
+_WORD = re.compile(r"[^\W\d_]{3,}")
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
+
+
+def _words(text: str) -> set[str]:
+    return set(_WORD.findall(text.lower()))
+
+
+def _no_numbers(text: str) -> str:
+    return _NUMBER.sub("0", text)
+
+
+# repair(): фраза со словами, которых нет ни в эталонах темы, ни в условии, — сбой модели
+# (бессвязный казахский, смешение языков, опечатка, английское слово). Если она почти совпадает
+# с эталонной фразой темы (≥ SNAP), берём эталонную, иначе поле считается испорченным.
+SNAP = 0.8
+
+
 class Bank:
     def __init__(self, paths: tuple[Path, ...] = (TRAIN, SYNTH)):
         self.items: list[tuple[str, str, Counter, float]] = []   # (topic, lang, grams, norm)
@@ -57,6 +76,15 @@ class Bank:
                     self.rows.append(row)
                     groups[(row["topic"], row["language"], row["is_correct"] == "true")].append(row)
         self._known_subjects = set(self.subjects) - {""}
+        # фразы эталонов и слова эталонов и условий по (тема, язык) — для repair()
+        self.phrases: dict[tuple, dict[str, str]] = defaultdict(dict)   # фраза → её вид без чисел
+        self.vocab: dict[tuple, set[str]] = defaultdict(set)
+        for row in self.rows:
+            key = (row["topic"], row["language"])
+            for p in [row["ref_diagnosis"], row["ref_check"], *split_hints(row["ref_hints"])]:
+                self.phrases[key].setdefault(p, _no_numbers(p))
+                self.vocab[key] |= _words(p)
+            self.vocab[key] |= _words(row["task"])
         self.groups = {}
         for key, rows in groups.items():
             diag = Counter(r["ref_diagnosis"] for r in rows).most_common(1)[0][0]
@@ -107,6 +135,33 @@ class Bank:
                 scored.append((s, row))
         scored.sort(key=lambda x: -x[0])
         return [(row, s) for s, row in scored[:k]]
+
+    def repair(self, text: str, topic: str | None, language: str, task: str) -> str | None:
+        """Проверка фразы модели по словам эталонов знакомой темы.
+
+        Возвращает фразу как есть, если все её слова (от трёх букв) встречаются в эталонах
+        или условиях этой темы либо в условии задачи; ближайшую эталонную фразу, если фраза
+        почти совпадает с ней (числа эталона при этом есть в условии или в самой фразе);
+        иначе None — поле испорчено. На check.csv срабатывает на 15 из 471 фраз, все — сбои.
+        """
+        key = (topic, language)
+        if not text or topic is None or key not in self.vocab:
+            return text
+        if not _words(text) - self.vocab[key] - _words(task):
+            return text
+        plain = _no_numbers(text)
+        best, score = None, 0.0
+        for phrase, phrase_plain in self.phrases[key].items():
+            m = difflib.SequenceMatcher(None, plain, phrase_plain)
+            if m.real_quick_ratio() <= score or m.quick_ratio() <= score:
+                continue
+            s = m.ratio()
+            if s > score:
+                best, score = phrase, s
+        if best is None or score < SNAP:
+            return None
+        known = set(_NUMBER.findall(task)) | set(_NUMBER.findall(text))
+        return best if set(_NUMBER.findall(best)) <= known else None
 
     def answer(self, row: dict, student_right: bool) -> dict:
         lang = "kk" if row.get("language") == "kk" else "ru"

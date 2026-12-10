@@ -211,6 +211,21 @@ def _field_ok(text: str, row: dict, student_right: bool) -> bool:
     return not has_kk
 
 
+def _repair_glitches(ans: TutorAnswer, row: dict, topic: str | None, fixes: list[str]) -> TutorAnswer:
+    """Сбои модели на знакомой теме (см. Bank.repair): почти верная фраза заменяется эталонной,
+    испорченная — пустой строкой (диагноз и вопрос потом берутся из банка, шаг выбрасывается)."""
+    if topic is None:
+        return ans
+    bank, lang, task = fallback_bank(), row.get("language", ""), row.get("task", "")
+    fix = lambda text: bank.repair(text, topic, lang, task)  # noqa: E731
+    diagnosis, check = fix(ans.diagnosis) or "", fix(ans.check_question) or ""
+    hints = [h2 for h2 in (fix(h) for h in ans.hint_steps) if h2]
+    out = TutorAnswer(diagnosis, hints, check)
+    if out != ans:
+        fixes.append("glitch")
+    return out
+
+
 def finalize(ans: TutorAnswer | None, row: dict) -> tuple[TutorAnswer, list[str]]:
     """Проверяет каждое поле; плохое заменяет запасным. Никогда не возвращает пустой ответ."""
     student_right = is_same_answer(row["student_answer"], row["correct_answer"])
@@ -219,6 +234,7 @@ def finalize(ans: TutorAnswer | None, row: dict) -> tuple[TutorAnswer, list[str]
     if ans is None:
         ans = TutorAnswer("", [], "")
         fixes.append("format")
+    ans = _repair_glitches(ans, row, fb.get("topic"), fixes)
 
     diagnosis = ans.diagnosis
     contradicts = (student_right and _NEGATIVE.search(diagnosis or "")) or \
