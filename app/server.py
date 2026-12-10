@@ -10,7 +10,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from app.tutor import Tutor
 
@@ -19,8 +19,12 @@ tutor = Tutor()
 
 
 class TutorRequest(BaseModel):
+    # Поля строки CSV. Числа (если CSV прочитан, например, pandas) приводятся к строке, лишние
+    # поля (topic, level, is_correct…) игнорируются, без subject тема ищется по всем предметам.
+    model_config = ConfigDict(coerce_numbers_to_str=True)
+
     id: str | int | None = None
-    subject: str
+    subject: str = ""
     language: str
     task: str
     correct_answer: str

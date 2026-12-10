@@ -139,3 +139,11 @@ def test_known_topic_uses_model():
     for row in rows("check.csv")[:20]:
         tutor.answer(row)
         assert "unknown_topic" not in tutor.last_fixes
+
+
+def test_request_accepts_numbers_and_extra_fields():
+    """Жюри может прислать числа вместо строк и лишние поля CSV — это не должно давать 422."""
+    from app.server import TutorRequest
+    req = TutorRequest(id=7, language="ru", task="t", correct_answer=378, student_answer=18.5,
+                       topic="x", is_correct=False)
+    assert req.correct_answer == "378" and req.student_answer == "18.5" and req.subject == ""
