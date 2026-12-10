@@ -7,4 +7,6 @@
 !data/synth.csv
 !models/
 !docker/entrypoint.sh
+!docker/vocab_trim.py
+!docker/vocab_keep.txt
 **/__pycache__
