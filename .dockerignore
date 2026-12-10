@@ -1,0 +1,10 @@
+# В контекст сборки идёт только то, что копирует Dockerfile (build/ и окружения — гигабайты)
+*
+!requirements.txt
+!app/
+!prompts/
+!data/train.csv
+!data/synth.csv
+!models/
+!docker/entrypoint.sh
+**/__pycache__

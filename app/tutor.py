@@ -345,7 +345,7 @@ class Tutor:
 
     def answer(self, row: dict) -> tuple[TutorAnswer, str]:
         """Возвращает (проверенный ответ, сырой текст модели). Ответ никогда не пустой."""
-        if UNKNOWN_TOPIC == "template" and fallback_bank().topic(row["task"], row["language"])[0] is None:
+        if UNKNOWN_TOPIC == "template" and fallback_bank().topic(row["task"], row["language"], row.get("subject"))[0] is None:
             # незнакомая тема: модель здесь путает формулы с похожих тем, шаблон предмета надёжнее
             right = is_same_answer(row["student_answer"], row["correct_answer"])
             fb = generic_answer(row, right)
