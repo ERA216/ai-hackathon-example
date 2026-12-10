@@ -20,9 +20,12 @@ command -v "${LLAMA_BIN}" >/dev/null 2>&1 || LLAMA_BIN="$(command -v llama-serve
 
 # LLAMA_ARGS — доп. флаги llama-server. Для дообученной модели по умолчанию пусто: MTP-голова
 # осталась от базовой модели, её черновики часто отвергаются, и генерация медленнее (замер в README).
+# --cache-ram 0: без кэша промптов в RAM. По умолчанию llama-server копит его до 8 ГБ, и у гибридной
+# Qwen3.5 (рекуррентные слои) каждая запись добавляет ~40 МБ: за 100 запросов 1,0 → 5,0 ГБ, на 500
+# записях контейнер упёрся бы в лимит 8 ГБ. Задачи не повторяются, так что кэш и не ускорял.
 # shellcheck disable=SC2086
 "${LLAMA_BIN}" -m "${MODEL_PATH}" --host 127.0.0.1 --port 8081 \
-  -t "${LLAMA_THREADS}" -c 4096 --log-disable ${LLAMA_ARGS:-} &
+  -t "${LLAMA_THREADS}" -c 4096 --cache-ram 0 --log-disable ${LLAMA_ARGS:-} &
 
 # ждём, пока модель загрузится (лимит по ТЗ — 60 секунд)
 for _ in $(seq 1 60); do
