@@ -16,7 +16,7 @@ docker-build:       ## собрать образ решения (нужен mode
 	docker build -t $(IMAGE) .
 
 docker-run:         ## запустить образ в лимитах ТЗ: 8 ГБ RAM, 4 CPU, файловая система только для чтения
-	docker run --rm -p 8000:8000 --cpus=4 --memory=8g --memory-swap=8g --read-only --tmpfs /tmp:size=512m $(IMAGE)
+	docker run --rm -p 8000:8000 --cpus=4 --memory=8g --memory-swap=8g --read-only --tmpfs /tmp $(IMAGE)
 
 docker-bench:       ## прогнать бенч против запущенного образа
 	$(PY) -m bench.run_bench --url http://localhost:8000 --csv data/check.csv
